@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+
+# your own networks, boxes and addresses stay at home (made-up ones: settings.example.json)
+settings.json

@@ -1,0 +1,17 @@
+{
+  "note": "Everything here is made up. Copy it to ~/.config/wifi-walk/settings.json and put in your own. That file never belongs in a repo: a Wi-Fi name or hardware address can be looked up on public maps.",
+  "today": {"wifi": "OldNet", "maker": "old router"},
+  "instead": {"wifi": "NewNet", "maker": "new router"},
+  "boxes": [
+    {"id": "old", "net": "OldNet", "name": "Old router", "floor": "downstairs", "radios": {"02:00:00:00:00:01": "2.4", "02:00:00:00:00:02": "5"}},
+    {"id": "old-a", "net": "OldNet", "name": "Old repeater A", "floor": "downstairs", "radios": {"02:00:00:00:00:03": "2.4", "02:00:00:00:00:04": "5"}},
+    {"id": "old-b", "net": "OldNet", "name": "Old repeater B", "floor": "upstairs", "radios": {"02:00:00:00:00:05": "2.4", "02:00:00:00:00:06": "5"}},
+    {"id": "new-up", "net": "NewNet", "name": "New, upstairs", "floor": "upstairs", "radios": {"02:00:00:00:00:07": "2.4", "02:00:00:00:00:08": "5", "02:00:00:00:00:09": "6"}},
+    {"id": "new-down", "net": "NewNet", "name": "New, downstairs", "floor": "downstairs", "radios": {"02:00:00:00:00:0a": "2.4", "02:00:00:00:00:0b": "5"}}
+  ],
+  "switched_off": {"name": "the provider's box", "prefixes": ["02:ff:ff"]},
+  "router": "192.168.1.1",
+  "phone": {"serial": "EXAMPLE123", "addresses": ["192.168.1.20:5555"]},
+  "glass": "192.168.1.30:5555",
+  "speed": {"internet": false, "server": "192.168.1.10:8000", "folder": "/srv/files", "wifi": "OldNet"}
+}

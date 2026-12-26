@@ -1,0 +1,304 @@
+#!/usr/bin/python3 -I
+"""Walk round the house and find the weak Wi-Fi spots.
+
+  wifi-walk allow phone|glass ["a note"]          this device may be used; without it, it is not contacted
+  wifi-walk check                                 one round with each allowed device: what it really tells
+  wifi-walk start [--minutes 25] [--no-speed] [--both]     start measuring in the background: with the phone, else with the Glass
+  wifi-walk room <name> [--floor upstairs|downstairs] [--at HH:MM[:SS]]    "now in the kitchen"
+  wifi-walk status | stop
+  wifi-walk fix <room> [--as <name>] [--floor upstairs|downstairs]         afterwards: another name or floor
+  wifi-walk report [<walk>]                       table + picture (the newest walk)
+
+Settings: ~/.config/wifi-walk/settings.json (example: settings.example.json). Logs: ~/.local/state/wifi-walk/walks/<time>/
+"""
+import argparse, fcntl, json, os, signal, subprocess, sys, threading, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True
+from wifiwalk import analyse, ears, meters, parse, report, rooms       # noqa: E402
+
+STATE = os.environ.get("WIFI_WALK_STATE", os.path.expanduser("~/.local/state/wifi-walk"))
+CURRENT, ALLOWED, WALKS = (os.path.join(STATE, n) for n in ("current.json", "allowed.json", "walks"))
+LOCK = os.environ.get("WIFI_WALK_LOCK") or os.path.expanduser(meters.PHONE.get("lock") or os.path.join(STATE, "phone.lock"))
+
+
+def die(s):
+    print(s, file=sys.stderr)
+    sys.exit(1)
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write(path, d):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def logger(folder):
+    """Adds one line per event. Several programs may add lines: each is one write to a file opened for appending."""
+    path, lock = os.path.join(folder, "log.jsonl"), threading.Lock()
+    def log(k, at=None, **kv):
+        with lock, open(path, "a") as f:
+            f.write(json.dumps({"at": round(at or time.time(), 1), "k": k, **kv}, ensure_ascii=False) + "\n")
+    return log
+
+
+def running():
+    """The walk that is being measured now, or None. The number alone isn't enough: it may belong to another program by now."""
+    c = read(CURRENT)
+    try:
+        with open(f"/proc/{c['pid']}/cmdline", "rb") as f:
+            return c if c["dir"].encode() in f.read().split(b"\0") else None
+    except (OSError, TypeError, KeyError):
+        return None
+
+
+def newest():
+    try:
+        return os.path.join(WALKS, max(n for n in os.listdir(WALKS) if os.path.exists(os.path.join(WALKS, n, "log.jsonl"))))
+    except (OSError, ValueError):
+        die("no walk yet")
+
+
+def allowed():
+    a = read(ALLOWED, {})
+    return [m for m in ("phone", "glass") if m in a]
+
+
+def phone_lock():
+    """One user of the phone at a time. adb's server must be up before, or it would keep the lock."""
+    meters.adb("devices", timeout=15)
+    os.makedirs(os.path.dirname(LOCK), exist_ok=True)
+    f = open(LOCK, "a")
+    for _ in range(10):
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            time.sleep(0.5)
+    die(f"the phone is in use by another program (lock {LOCK}): `fuser {LOCK}` shows whom")
+
+
+# ------------------------------------------------------------------ commands
+def allow(a):
+    d = read(ALLOWED, {})
+    d[a.device] = {"words": a.words or "", "at": time.strftime("%F %T")}
+    write(ALLOWED, d)
+    print(f"noted: {a.device} may be used for walks (remove it from {ALLOWED} to take it back)")
+
+
+def check(a):
+    boxes, names = parse.Boxes(), allowed() or die("no device is allowed yet: wifi-walk allow phone")
+    if running():
+        die("a walk is running: wifi-walk status")
+    keep = phone_lock() if "phone" in names else None
+    for n in names:
+        seen = []
+        log = lambda k, at=None, **kv: seen.append({"k": k, "at": at, **kv})
+        url = meters.big_file() if n == "phone" else None
+        m = meters.Phone(boxes, log, threading.Event(), url=url) if n == "phone" else meters.Glass(boxes, log, threading.Event())
+        try:
+            m.serial = m.find()
+            for i in range(4):
+                t = time.time()
+                m.next_speed = 0 if i == 3 else time.time() + 99
+                m.round()
+                time.sleep(max(0, m.every - (time.time() - t)))
+        except meters.Gone as e:
+            print(f"{n}: {e}")
+            continue
+        finally:
+            if n == "glass":
+                m.close()
+        g = lambda k: [e for e in seen if e["k"] == k]
+        l = (g("link") or [{}])[-1]
+        print(f"{n}: connected to {l.get('net')} ({l.get('box')}), {l.get('band')} GHz, {l.get('dbm')} dBm, link {l.get('mbit')} Mbit/s"
+              if l.get("box") else f"{n}: NO connection line understood")
+        for s in g("scan"):
+            print(f"  scan {time.strftime('%H:%M:%S', time.localtime(s['at']))}: " + ", ".join(f"{x['box']} {x['band']}: {x['dbm']}" for x in s["levels"]) + f"; {s['others']} other networks")
+        if len(g("scan")) < 2:
+            print("  scans: only", len(g("scan")), "fresh in 4 rounds" + (": expected, its shell can't ask for one" if n == "glass" else ": NOT enough for a walk"))
+        p = g("ping")
+        print("  delay: " + (f"{sum(x['got'] for x in p)} of {sum(x['sent'] for x in p)} answered, " + " ".join(f"{y:.0f}" for x in p for y in x["ms"]) + " ms" if p else "NOT understood"))
+        if n == "phone":
+            print("  speed: " + (f"{g('speed')[0]['mbit']} Mbit/s" if g("speed") else "none (not in the settings, no big file on your server, or no curl/nc on the phone)"))
+    del keep
+
+
+def start(a):
+    if c := running():
+        die(f"a walk is already running since {c['since']}: wifi-walk stop")
+    ok = allowed()
+    if not ok:
+        die("no device is allowed yet: wifi-walk allow phone")
+    names = ok if a.both else ok[:1]                   # with the phone measuring, the Glass is only ears and eyes
+    folder = os.path.join(WALKS, time.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(folder, mode=0o700)
+    with open(os.path.join(folder, "run.log"), "w") as f:
+        p = subprocess.Popen([sys.executable, "-I", os.path.realpath(__file__), "_run", folder, "--minutes", str(a.minutes), "--meters", ",".join(names)] + (["--pictures"] if "glass" in ok and not a.no_pictures else [])
+                             + (["--no-speed"] if a.no_speed else []),
+                             stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True)
+    write(CURRENT, {"pid": p.pid, "dir": folder, "since": time.strftime("%H:%M:%S")})
+    t = time.time()
+    while time.time() - t < 25:
+        time.sleep(0.5)
+        if p.poll() is not None:
+            with open(os.path.join(folder, "run.log")) as f:
+                die("not started: " + (f.read().strip()[-400:] or "it ended at once"))
+        ev = events(folder)
+        ok = {e["meter"] for e in ev if e["k"] == "link" and e.get("box")}
+        if ok >= set(names) or ok and time.time() - t > 15:
+            print(f"measuring with {' and '.join(sorted(ok))}: the walk can begin" + (f" ({', '.join(set(names) - ok)} doesn't answer yet)" if set(names) - ok else ""))
+            return
+    print("started, but no device answers yet; it keeps trying. wifi-walk status")
+
+
+def events(folder):
+    try:
+        return analyse.load(os.path.join(folder, "log.jsonl"))
+    except OSError:
+        return []
+
+
+def run(a):
+    os.umask(0o077)
+    log, stop = logger(a.folder), threading.Event()
+    boxes, names = parse.Boxes(), a.meters.split(",")
+    keep = phone_lock() if "phone" in names else None
+    log("start", meters=names, **({"test": True} if os.environ.get("WIFI_WALK_TEST") else {}))
+    ms = []
+    if "phone" in names:
+        ms.append(meters.Phone(boxes, log, stop, url=None if a.no_speed else meters.big_file(), speed=not a.no_speed))
+    if "glass" in names:
+        ms.append(meters.Glass(boxes, log, stop))
+    phone = next((m for m in ms if m.name_ == "phone"), None)
+    ear = ears.Ears(log, stop, on_room=lambda: phone and phone.soon(), pictures_every=5 if a.pictures else 0)
+    why = ["the time was up"]
+    def end(*_):
+        why[0] = "stopped"
+        stop.set()
+    signal.signal(signal.SIGTERM, end)
+    for t in ms + [ear]:
+        t.start()
+    stop.wait(a.minutes * 60)
+    stop.set()
+    for t in ms + [ear]:
+        t.join(18)
+    for m in ms:
+        if m.name_ == "glass":
+            m.close()
+    log("stop", why=why[0])
+    del keep
+
+
+def room(a):
+    c = running()
+    folder = c["dir"] if c else newest()
+    at = time.time()
+    if a.at:
+        day = time.strftime("%Y-%m-%d ", time.localtime(events(folder)[0]["at"]))
+        at = time.mktime(time.strptime(day + (a.at if a.at.count(":") == 2 else a.at + ":00"), "%Y-%m-%d %H:%M:%S"))
+    elif not c:
+        die("no walk is running; for a finished one add --at HH:MM:SS")
+    name = " ".join(a.name).strip()
+    h = rooms.heard(name)
+    logger(folder)("room", at=at, room=h[0] if h and h[0] else rooms.clean(name), floor=a.floor or (h and h[1]) or rooms.floor_in(name), by="command")
+    print(f"{time.strftime('%H:%M:%S', time.localtime(at))}: {name}")
+
+
+def fix(a):
+    if not (a.new or a.floor):
+        die("say what to change: --as <name> or --floor upstairs|downstairs")
+    logger(newest())("fix", room=a.room, **{k: v for k, v in (("as", a.new), ("floor", a.floor)) if v})
+    print("noted; now: wifi-walk report")
+
+
+def status(a):
+    c = running()
+    if not c:
+        print("no walk is running" + (f"; the newest: {newest()}" if os.path.isdir(WALKS) and os.listdir(WALKS) else ""))
+        return
+    ev = events(c["dir"])
+    r = [e for e in ev if e["k"] == "room"]
+    print(f"measuring since {c['since']}; rooms so far: " + (", ".join(e["room"] or f"({e['floor']})" for e in r) or "none"))
+    for m in ("phone", "glass"):
+        l = [e for e in ev if e.get("meter") == m]
+        if l:
+            on = [e for e in l if e["k"] == "link"]
+            print(f"  {m}: last answer {time.time() - on[-1]['at']:.0f} s ago, {on[-1].get('dbm')} dBm on {on[-1].get('box')}; {sum(e['k'] == 'scan' for e in l)} scans, "
+                  f"{sum(e['k'] == 'speed' for e in l)} speed tests, {sum(e['k'] == 'lost' for e in l)} breaks" if on else f"  {m}: no answer yet ({l[-1].get('why') or l[-1].get('what')})")
+
+
+def stop(a):
+    c = running()
+    if not c:
+        die("no walk is running")
+    os.kill(c["pid"], signal.SIGTERM)
+    for _ in range(50):
+        if not running():
+            break
+        time.sleep(0.5)
+    else:
+        die("it doesn't end; look at " + c["dir"])
+    print("stopped. Now: wifi-walk report")
+
+
+def make_report(a):
+    folder = newest() if not a.walk else a.walk if os.path.isdir(a.walk) else os.path.join(WALKS, a.walk)
+    ev = events(folder)
+    if not ev:
+        die("this walk's log is empty")
+    boxes = parse.Boxes()
+    d = analyse.analyse(ev, boxes)
+    png = report.picture(d, boxes, os.path.join(folder, "report.png")) if d["rooms"] else None
+    md = report.markdown(d, boxes, png)
+    with open(os.path.join(folder, "report.md"), "w") as f:
+        f.write(md)
+    print(md)
+    shots = {r["room"]: [p for p in r["pictures"] if os.path.exists(p)] for r in d["rooms"]}
+    if any(shots.values()):
+        print("Pictures to check the places:")
+        for r, p in shots.items():
+            if p:
+                print(f"  {r}: {p[len(p) // 2]}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    def add(name, fn, **kw):
+        p = sub.add_parser(name, **kw)
+        p.set_defaults(fn=fn)
+        return p
+    p = add("allow", allow); p.add_argument("device", choices=["phone", "glass"]); p.add_argument("words", nargs="?")
+    add("check", check)
+    p = add("start", start); r = add("_run", run)
+    r.add_argument("folder"); r.add_argument("--meters")
+    for q in (p, r):
+        q.add_argument("--minutes", type=float, default=25)
+        q.add_argument("--no-speed", action="store_true")
+    p.add_argument("--no-pictures", action="store_true"); p.add_argument("--both", action="store_true", help="measure with the Glass too, not only the phone")
+    r.add_argument("--pictures", action="store_true")
+    p = add("room", room); p.add_argument("name", nargs="+"); p.add_argument("--floor", choices=["upstairs", "downstairs"]); p.add_argument("--at")
+    p = add("fix", fix); p.add_argument("room"); p.add_argument("--as", dest="new"); p.add_argument("--floor", choices=["upstairs", "downstairs"])
+    add("status", status); add("stop", stop)
+    p = add("report", make_report); p.add_argument("walk", nargs="?")
+    a = ap.parse_args()
+    parse.settings()                        # says what to do when there are none yet
+    try:
+        a.fn(a)
+    except meters.Gone as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()
